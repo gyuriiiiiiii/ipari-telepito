@@ -118,8 +118,14 @@ jelszo_beallitas() {
     if [ -z "$JELSZO" ]; then
         JELSZO=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
     fi
-    if ! [[ "$JELSZO" =~ ^[A-Za-z0-9._-]{8,}$ ]]; then
-        echo "HIBA: a jelszó legalább 8 karakter legyen (ékezet nélküli betű, szám, . _ -)."
+    # A jelszó hosszának és karaktereinek külön ellenőrzése
+    local minta='^[A-Za-z0-9._!#&@-]+$'
+    if [ "${#JELSZO}" -lt 8 ]; then
+        echo "HIBA: a jelszó túl rövid (${#JELSZO} karakter), legalább 8 kell."
+        exit 1
+    fi
+    if ! [[ "$JELSZO" =~ $minta ]]; then
+        echo "HIBA: tiltott karakter a jelszóban. Használható: a-z A-Z 0-9 . _ - ! # & @"
         exit 1
     fi
     ( umask 077
