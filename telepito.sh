@@ -154,10 +154,23 @@ hosztnev_beallitas() {
 }
 
 # ------------------------------ CSOMAGOK -------------------------------------
+# Csomagtelepítés legfeljebb 3 próbával (ha megszakad a letöltés)
 apt_telepit() {
-    local leiras="$1"; shift
-    futtat "$leiras" apt-get -y -o DPkg::Lock::Timeout=300 \
-        -o Dpkg::Options::=--force-confold install "$@"
+    local leiras="$1" proba; shift
+    for proba in 1 2 3; do
+        echo "--- $(date '+%F %T') $leiras ($proba. próba)" >> "$RESZLETES"
+        if apt-get -y -o DPkg::Lock::Timeout=300 \
+            -o Dpkg::Options::=--force-confold install "$@" >> "$RESZLETES" 2>&1; then
+            info "kész: $leiras ($proba. próba)"
+            return 0
+        fi
+        if [ "$proba" -lt 3 ]; then
+            figyel "$leiras: nem sikerült, újrapróbálom 20 mp múlva"
+            sleep 20
+        fi
+    done
+    eredmeny hiba "$leiras (részletek: $RESZLETES)"
+    return 1
 }
 
 csomagok_telepitese() {
