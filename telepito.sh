@@ -22,7 +22,9 @@ IPARI_USER="ipari"                                      # MQTT, adatbázis, Node
 ADATBAZIS="ipari_adatok"
 GPIO_ZOLD=17                                            # külső zöld LED (11-es láb)
 GPIO_PIROS=27                                           # külső piros LED (13-as láb)
-NODERED_URL="https://github.com/node-red/linux-installers/releases/latest/download/install-update-nodered-deb"
+SUDO_IDEIGLENES="/etc/sudoers.d/ipari-telepito"         # csak a Node-RED telepítéséig
+NODERED_ALAP="https://github.com/node-red/linux-installers/releases/latest"
+NODERED_URL="$NODERED_ALAP/download/install-update-nodered-deb"
 
 ZOLD='\033[1;32m'; PIROS='\033[1;31m'; SARGA='\033[1;33m'; KEK='\033[1;36m'; ALAP='\033[0m'
 
@@ -60,6 +62,37 @@ futtat() {
     fi
     eredmeny hiba "$leiras (részletek: $RESZLETES)"
     return 1
+}
+
+# Mint a "futtat", de hálózati megszakadás ellen legfeljebb 3-szor próbálja
+futtat_ujra() {
+    local leiras="$1" proba; shift
+    for proba in 1 2 3; do
+        echo "--- $(date '+%F %T') $leiras ($proba. próba)" >> "$RESZLETES"
+        if "$@" >> "$RESZLETES" 2>&1; then
+            info "kész: $leiras ($proba. próba)"
+            return 0
+        fi
+        if [ "$proba" -lt 3 ]; then
+            figyel "$leiras: nem sikerült, újrapróbálom 20 mp múlva"
+            sleep 20
+        fi
+    done
+    eredmeny hiba "$leiras (részletek: $RESZLETES)"
+    return 1
+}
+
+# A korábbi napló megőrzése dátumozott néven, hogy az új futás ne írja felül
+regi_naplo_megorzese() {
+    [ -s "$1" ] || return 0
+    mv "$1" "${1%.log}_$(date -r "$1" '+%F_%H%M%S').log"
+}
+
+# Biztonsági másolat egy beállításfájlról módosítás előtt (cp -a: a tulajdonos,
+# a jogosultság és az időbélyeg is megmarad)
+beallitas_mentese() {
+    [ -e "$1" ] || return 0
+    futtat "biztonsági másolat: $1" cp -a "$1" "$1.mentes_$(date '+%F_%H%M%S')"
 }
 
 sugo() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
@@ -144,13 +177,20 @@ hosztnev_beallitas() {
     regi=$(hostname)
     uj="pi-node-$(echo "$MAC" | tr -d ':' | tail -c 3 | tr 'A-Z' 'a-z')"
 
-    # Először a hosts fájl, hogy a sudo ne panaszkodjon ismeretlen névre
+    # Először a hosts fájl, hogy a sudo ne panaszkodjon ismeretlen névre.
+    # Előbb egy ideiglenes fájlba készül, és csak eltérés esetén írjuk át.
+    local uj_hosts; uj_hosts=$(mktemp)
     if grep -q '^127\.0\.1\.1' /etc/hosts; then
-        sed "s/^127\.0\.1\.1.*/127.0.1.1\t${uj}.vallalat.helyi ${uj}/" /etc/hosts > /tmp/hosts.uj
-        cat /tmp/hosts.uj > /etc/hosts; rm -f /tmp/hosts.uj
+        sed "s/^127\.0\.1\.1.*/127.0.1.1\t${uj}.vallalat.helyi ${uj}/" /etc/hosts > "$uj_hosts"
     else
-        printf '127.0.1.1\t%s.vallalat.helyi %s\n' "$uj" "$uj" >> /etc/hosts
+        cat /etc/hosts > "$uj_hosts"
+        printf '127.0.1.1\t%s.vallalat.helyi %s\n' "$uj" "$uj" >> "$uj_hosts"
     fi
+    if ! cmp -s "$uj_hosts" /etc/hosts; then
+        beallitas_mentese /etc/hosts
+        cat "$uj_hosts" > /etc/hosts
+    fi
+    rm -f "$uj_hosts"
     futtat "hosztnév átállítása ($regi -> $uj)" hostnamectl set-hostname "$uj"
 
     # Az új Raspberry Pi OS-ben a cloud-init újraindításkor visszaírhatná a régi
@@ -162,21 +202,9 @@ hosztnev_beallitas() {
 # ------------------------------ CSOMAGOK -------------------------------------
 # Csomagtelepítés legfeljebb 3 próbával (ha megszakad a letöltés)
 apt_telepit() {
-    local leiras="$1" proba; shift
-    for proba in 1 2 3; do
-        echo "--- $(date '+%F %T') $leiras ($proba. próba)" >> "$RESZLETES"
-        if apt-get -y -o DPkg::Lock::Timeout=300 \
-            -o Dpkg::Options::=--force-confold install "$@" >> "$RESZLETES" 2>&1; then
-            info "kész: $leiras ($proba. próba)"
-            return 0
-        fi
-        if [ "$proba" -lt 3 ]; then
-            figyel "$leiras: nem sikerült, újrapróbálom 20 mp múlva"
-            sleep 20
-        fi
-    done
-    eredmeny hiba "$leiras (részletek: $RESZLETES)"
-    return 1
+    local leiras="$1"; shift
+    futtat_ujra "$leiras" apt-get -y -o DPkg::Lock::Timeout=300 \
+        -o Dpkg::Options::=--force-confold install "$@"
 }
 
 csomagok_telepitese() {
@@ -184,7 +212,9 @@ csomagok_telepitese() {
     export DEBIAN_FRONTEND=noninteractive    # az apt ne kérdezzen semmit
     export NEEDRESTART_MODE=a
 
-    futtat "csomaglista frissítése" apt-get -o DPkg::Lock::Timeout=300 update
+    # Az "Error-Mode=any" nélkül az apt letöltési hibánál is sikert jelezne
+    futtat_ujra "csomaglista frissítése" apt-get -o DPkg::Lock::Timeout=300 \
+        -o APT::Update::Error-Mode=any update
     apt_telepit "hibakereső és segédeszközök" \
         sudo curl wget git nano htop tmux tree jq lsof ncdu rsync net-tools \
         bind9-dnsutils nmap tcpdump iperf3 python3 alsa-utils ufw
@@ -209,10 +239,36 @@ EOF
 }
 
 # ------------------------------ NODE-RED -------------------------------------
+# A hivatalos telepítő futtatása. Akkor sikeres, ha a parancs is a helyén van.
+nodered_telepito_futtatasa() {
+    sudo -u "$FELH" -H env USER="$FELH" bash -c 'cd ~ && bash "$@"' _ "$@" < /dev/null
+    local kod=$?
+    hash -r                        # a bash keresse meg újra a parancsokat
+    [ "$kod" -eq 0 ] && command -v node-red > /dev/null
+}
+
+# A telepítés idejére adott sudo jogok visszavonása
+sudo_jog_visszavonasa() {
+    rm -f "$SUDO_IDEIGLENES"
+    if [ "${SUDO_CSOPORT_UJ:-0}" -eq 1 ]; then
+        futtat "$FELH kivétele a sudo csoportból" gpasswd -d "$FELH" sudo
+        SUDO_CSOPORT_UJ=0
+    fi
+}
+
+# Dashboard telepítése a normál felhasználó .node-red mappájába. Saját
+# gyorsítótár kell: a közösben root tulajdonú fájlok lehetnek (EACCES)
+nodered_dashboard() {
+    sudo -u "$FELH" -H bash -c '
+        mkdir -p ~/.node-red && cd ~/.node-red || exit 1
+        gyt=$(mktemp -d)
+        npm install --cache "$gyt" --no-audit --no-fund @flowfuse/node-red-dashboard
+        kod=$?; rm -rf "$gyt"; exit "$kod"'
+}
+
 nodered_telepitese() {
     cim "Node-RED telepítése ($PLATFORM)"
     local telepito=/tmp/nodered-telepito.sh
-    local ideiglenes=/etc/sudoers.d/ipari-telepito
     local kapcsolok=(--confirm-install --no-init)
 
     # PLATFORMKÜLÖNBSÉG: Pi-n a GPIO-kezelő csomópontok is kellenek, PC-n nem
@@ -222,29 +278,30 @@ nodered_telepitese() {
         kapcsolok+=(--skip-pi)
     fi
 
-    futtat "Node-RED telepítő letöltése" curl -fsSL -o "$telepito" "$NODERED_URL" || return
+    futtat_ujra "Node-RED telepítő letöltése" curl -fsSL -o "$telepito" "$NODERED_URL" || return
     chmod 644 "$telepito"
 
     # A hivatalos telepítőt NORMÁL felhasználóként kell futtatni, különben a
-    # Node-RED rootként futna. Ehhez rövid időre jelszó nélküli sudo jog kell,
-    # amit a telepítés után azonnal visszavonunk.
-    usermod -aG sudo "$FELH"
-    echo "$FELH ALL=(ALL) NOPASSWD: ALL" > "$ideiglenes"
-    chmod 440 "$ideiglenes"
-    trap 'rm -f /etc/sudoers.d/ipari-telepito' EXIT
+    # Node-RED rootként futna. A telepítő megköveteli a sudo csoporttagságot, és
+    # jelszó nélküli sudo jog is kell neki. Mindkettőt csak a telepítés idejére
+    # adjuk meg, utána visszavonjuk (megszakítás esetén a trap gondoskodik róla).
+    SUDO_CSOPORT_UJ=0
+    trap sudo_jog_visszavonasa EXIT
+    if ! id -nG "$FELH" | grep -qw sudo; then
+        SUDO_CSOPORT_UJ=1          # eddig nem volt tag, a végén kivesszük
+        usermod -aG sudo "$FELH"
+    fi
+    ( umask 227; echo "$FELH ALL=(ALL) NOPASSWD: ALL" > "$SUDO_IDEIGLENES" )
     info "Node.js és Node-RED telepítése, Pi 3-on ez 10-20 perc is lehet..."
-    futtat "Node-RED telepítése $FELH felhasználóként" \
-        sudo -u "$FELH" -H env USER="$FELH" bash -c 'cd ~ && bash "$@"' _ \
-        "$telepito" "${kapcsolok[@]}" < /dev/null
-    rm -f "$ideiglenes"
+    futtat_ujra "Node-RED telepítése $FELH felhasználóként" \
+        nodered_telepito_futtatasa "$telepito" "${kapcsolok[@]}"
+    sudo_jog_visszavonasa
 
     if ! command -v node-red > /dev/null; then
         eredmeny hiba "A node-red parancs nem található a telepítés után"
         return
     fi
-    # Saját gyorsítótár kell: a közösben root tulajdonú fájlok lehetnek (EACCES)
-    futtat "Node-RED dashboard telepítése" \
-        sudo -u "$FELH" -H bash -c 'mkdir -p ~/.node-red && cd ~/.node-red && gyt=$(mktemp -d) && npm install --cache "$gyt" --no-audit --no-fund @flowfuse/node-red-dashboard && rm -rf "$gyt"'
+    futtat_ujra "Node-RED dashboard telepítése" nodered_dashboard
     futtat "Node-RED jelszavas védelme" nodered_jelszo
     futtat "Node-RED indítása" systemctl enable nodered
     futtat "Node-RED újraindítása" systemctl restart nodered
@@ -302,6 +359,7 @@ EOF
     mkdir -p "$MEGOSZTAS/naplok" "$MEGOSZTAS/konfig"
     chown -R "$FELH": "$MEGOSZTAS"
     if ! grep -q '^\[ipari\]' /etc/samba/smb.conf; then
+        beallitas_mentese /etc/samba/smb.conf
         cat >> /etc/samba/smb.conf <<EOF
 
 [ipari]
@@ -454,7 +512,8 @@ webre_var() {
 mqtt_proba() {
     local ki
     ki=$(mktemp)
-    mosquitto_sub -h localhost -u "$IPARI_USER" -P "$JELSZO" -t ipari/proba -C 1 -W 8 > "$ki" 2>/dev/null &
+    mosquitto_sub -h localhost -u "$IPARI_USER" -P "$JELSZO" -t ipari/proba \
+        -C 1 -W 8 > "$ki" 2>/dev/null &
     local pid=$!
     sleep 2
     mosquitto_pub -h localhost -u "$IPARI_USER" -P "$JELSZO" -t ipari/proba -m "szia" 2>/dev/null
@@ -539,6 +598,7 @@ ellenorzes() {
 
 # ------------------------------- NAPLÓ ---------------------------------------
 naplo_iras() {
+    regi_naplo_megorzese "$NAPLO"
     {
         echo "IPARI TELEPÍTÉS - ÖSSZEGZÉS"
         echo "Dátum:         $(date '+%Y-%m-%d %H:%M:%S')"
@@ -628,7 +688,8 @@ led_villog() {
     done
     [ -z "$ut" ] && return 1
     modprobe ledtrig-timer 2>/dev/null
-    { echo timer > "$ut/trigger" && echo "$3" > "$ut/delay_on" && echo "$4" > "$ut/delay_off"; } 2>/dev/null
+    { echo timer > "$ut/trigger" && echo "$3" > "$ut/delay_on" &&
+        echo "$4" > "$ut/delay_off"; } 2>/dev/null
 }
 
 led_jelzes() {
@@ -689,8 +750,10 @@ while [ $# -gt 0 ]; do
         --jelszo=*)     JELSZO="${1#*=}" ;;
         --ellenorzes)   MOD="ellenorzes" ;;
         --wifi)         MOD="wifi_menu" ;;
-        --wifi-kliens)  MOD="wifi_kliens"; WIFI_SSID="${2:-}"; WIFI_JELSZO="${3:-}"; shift $(( $# > 2 ? 2 : $# - 1 )) ;;
-        --wifi-ap)      MOD="wifi_ap";     WIFI_SSID="${2:-}"; WIFI_JELSZO="${3:-}"; shift $(( $# > 2 ? 2 : $# - 1 )) ;;
+        --wifi-kliens)  MOD="wifi_kliens"; WIFI_SSID="${2:-}"; WIFI_JELSZO="${3:-}"
+                        shift $(( $# > 2 ? 2 : $# - 1 )) ;;
+        --wifi-ap)      MOD="wifi_ap"; WIFI_SSID="${2:-}"; WIFI_JELSZO="${3:-}"
+                        shift $(( $# > 2 ? 2 : $# - 1 )) ;;
         --wifi-ki)      MOD="wifi_ki" ;;
         --teszt-jelzes) MOD="jelzes"; JELZES_TIPUS="${2:-ok}"; [ $# -gt 1 ] && shift ;;
         -h|--help)      sugo; exit 0 ;;
@@ -711,6 +774,7 @@ interfesz_keresese
 
 case "$MOD" in
     telepites)
+        regi_naplo_megorzese "$RESZLETES"
         : > "$RESZLETES"; chmod 600 "$RESZLETES"
         cim "Ipari csomópont telepítése"
         info "Platform: $PLATFORM ($MODELL, $ARCH), rendszer: $OS_NEV"
