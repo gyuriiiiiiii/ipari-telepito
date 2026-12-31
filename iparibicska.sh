@@ -9,6 +9,7 @@
 #  Állapot kiírása:       sudo bash iparibicska.sh --allapot
 #  Telepítés menü nélkül: sudo bash iparibicska.sh --telepit=mqtt,nodered
 #  Minden hiányzó:        sudo bash iparibicska.sh --hianyzo
+#  Törlés menü nélkül:    sudo bash iparibicska.sh --torol=samba,cockpit
 #  Csak ellenőrzés:       sudo bash iparibicska.sh --ellenorzes
 #  Wifi beállítása:       sudo bash iparibicska.sh --wifi
 #  Saját jelszó megadása: --jelszo='SajatJelszo1' (az első telepítéskor)
@@ -37,7 +38,8 @@ LISTA=""
 WIFI_SSID=""; WIFI_JELSZO=""
 
 # ------------------------ A VÁLASZTHATÓ ELEMEK -------------------------------
-# Új elem felvétele: ide egy sor, és egy ág a "telepit_egyet" függvénybe.
+# Új elem felvétele: ide egy sor, és egy-egy ág a "telepit_egyet" és a
+# "torlendo_csomagok" függvénybe.
 # A sorrend számít: a phpMyAdmin előtt kell az Apache és a MariaDB.
 ELEMEK=(eszkozok ssh mqtt nodered apache mariadb phpmyadmin samba cockpit hosztnev tuzfal)
 declare -A NEV=(
@@ -57,6 +59,7 @@ declare -A SZOLG=(                     # a hozzá tartozó systemd szolgáltatá
 declare -A PORTOK=(                    # a tűzfalon megnyitandó portok
     [ssh]="22/tcp"  [mqtt]="1883/tcp"  [nodered]="1880/tcp"  [apache]="80/tcp"
     [samba]="139/tcp 445/tcp 137/udp 138/udp"  [cockpit]="9090/tcp" )
+ESZKOZ_TORLENDO=()      # a törléskor töltjük fel
 ESZKOZOK=(curl wget git nano htop tmux tree jq lsof ncdu rsync net-tools
           bind9-dnsutils nmap tcpdump iperf3)
 
@@ -89,7 +92,7 @@ futtat() {
     return 1
 }
 
-sugo() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
+sugo() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # Biztonsági másolat egy beállításfájlról, a jogosultságok megtartásával
 mentes() {
@@ -619,6 +622,177 @@ hianyzok() {
     for e in "${ELEMEK[@]}"; do telepitve "$e" || echo "$e"; done
 }
 
+# --------------------------------- TÖRLÉS ------------------------------------
+# A programokat távolítja el. A beállítások és az adatok (adatbázis, Node-RED
+# folyamatok, Samba mappa) megmaradnak, így újratelepítéskor visszakaphatók.
+
+# Mely csomagok tartoznak az elemhez? Csak a ténylegesen telepítetteket adja vissza.
+torlendo_csomagok() {
+    local cs lista=()
+    case "$1" in
+        # A curl és a git marad: az ellenőrzéshez és a szkript frissítéséhez kell
+        eszkozok)   for cs in "${ESZKOZOK[@]}"; do
+                        case "$cs" in curl|git) ;; *) lista+=("$cs") ;; esac
+                    done ;;
+        ssh)        lista=(openssh-server) ;;
+        mqtt)       lista=(mosquitto mosquitto-clients) ;;
+        apache)     lista=(apache2) ;;
+        mariadb)    lista=(mariadb-server) ;;
+        phpmyadmin) lista=(phpmyadmin) ;;
+        samba)      lista=(samba) ;;
+        cockpit)    lista=(cockpit cockpit-ws cockpit-system cockpit-bridge) ;;
+    esac
+    for cs in "${lista[@]}"; do csomag_fent "$cs" && echo "$cs"; done
+}
+
+# Az apt előzetes próbája (-s): mi tűnne el összesen, a függőségekkel együtt?
+torles_proba() { LC_ALL=C apt-get -s remove "$@" 2>/dev/null | awk '/^Remv/ {print $2}'; }
+
+# Azok az eszközök, amelyekre más program nem épül. Például a MariaDB-nek kell
+# az lsof: ha azt törölnénk, az apt az adatbázis-szervert is levenné.
+szabad_eszkozok() {
+    local cs mas
+    for cs in $(torlendo_csomagok eszkozok); do
+        mas=$(torles_proba "$cs" | grep -vxF "$(printf '%s\n' "${ESZKOZOK[@]}")")
+        [ -z "$mas" ] && echo "$cs"
+    done
+}
+
+# Törölhető elemek: ami fent van. A hosztnevet nem lehet törölni, csak átírni.
+torolhetok() {
+    local e
+    for e in "${ELEMEK[@]}"; do
+        [ "$e" = "hosztnev" ] && continue
+        if [ "$e" = "eszkozok" ]; then
+            [ -n "$(torlendo_csomagok eszkozok)" ] && echo "$e"
+        elif telepitve "$e"; then
+            echo "$e"
+        fi
+    done
+}
+
+# Van-e most élő SSH kapcsolat? Ha igen, az SSH törlésével kizárnánk magunkat.
+ssh_kapcsolat() { [ -n "$(ss -Htn state established '( sport = :22 )' 2>/dev/null)" ]; }
+
+# Biztonsági kérdés. Az alapértelmezett válasz mindig a NEM.
+megerosites() {
+    if [ "$MOD" = "menu" ]; then
+        whiptail --title "BIZTOSAN TÖRLÖD?" --defaultno --scrolltext \
+            --yes-button "Igen, törlöm" --no-button "Nem" --yesno "$1" 20 74
+    else
+        local v
+        echo -e "\n$1\n"
+        read -r -p "Biztosan törlöd? Írd be, hogy igen: " v
+        [ "$v" = "igen" ]
+    fi
+}
+
+nodered_torlese() {
+    futtat "Node-RED leállítása" systemctl disable --now nodered
+    futtat "Node-RED eltávolítása" npm uninstall -g --no-audit --no-fund node-red
+    rm -f /lib/systemd/system/nodered.service /usr/bin/node-red-start \
+          /usr/bin/node-red-stop /usr/bin/node-red-restart /usr/bin/node-red-log
+    systemctl daemon-reload
+    hash -r        # a bash felejtse el a törölt parancs helyét
+}
+
+torol_egyet() {
+    cim "Törlés: ${NEV[$1]}"
+    local port cs csomagok
+    case "$1" in
+        nodered) nodered_torlese ;;
+        tuzfal)  futtat "tűzfal kikapcsolása" ufw --force disable ;;
+        *)  [ -n "${SZOLG[$1]:-}" ] &&
+                futtat "${SZOLG[$1]} leállítása" systemctl disable --now "${SZOLG[$1]}"
+            if [ "$1" = "eszkozok" ]; then csomagok=("${ESZKOZ_TORLENDO[@]}")
+            else mapfile -t csomagok < <(torlendo_csomagok "$1"); fi
+            [ "${#csomagok[@]}" -gt 0 ] &&
+                futtat "csomagok eltávolítása" apt-get -y -o DPkg::Lock::Timeout=300 \
+                    remove "${csomagok[@]}" ;;
+    esac
+    # A törölt szolgáltatás portja se maradjon nyitva
+    if tuzfal_aktiv; then
+        for port in ${PORTOK[$1]:-}; do
+            futtat "port bezárása: $port" ufw delete allow "$port"
+        done
+    fi
+    if [ "$1" = "tuzfal" ]; then
+        if tuzfal_aktiv; then eredmeny hiba "${NEV[$1]}: még mindig aktív"
+        else eredmeny ok "${NEV[$1]}: kikapcsolva"; fi
+    elif [ "$1" = "eszkozok" ]; then
+        for cs in "${ESZKOZ_TORLENDO[@]}"; do
+            csomag_fent "$cs" && { eredmeny hiba "$cs: még mindig telepítve van"; return; }
+        done
+        eredmeny ok "${NEV[$1]}: ${#ESZKOZ_TORLENDO[@]} csomag eltávolítva"
+    elif [[ " $(torolhetok | tr '\n' ' ') " == *" $1 "* ]]; then
+        eredmeny hiba "${NEV[$1]}: még mindig telepítve van"
+    else
+        eredmeny ok "${NEV[$1]}: eltávolítva"
+    fi
+}
+
+# torles elem1 elem2 ...
+torles() {
+    local -A kell=()
+    local e sor=() csomagok=() mind szoveg
+    for e in "$@"; do
+        [ -n "${NEV[$e]:-}" ] || { echo "Ismeretlen elem: $e (lehet: ${ELEMEK[*]})"; return 1; }
+        if [[ " $(torolhetok | tr '\n' ' ') " != *" $e "* ]]; then
+            figyel "${NEV[$e]}: nincs telepítve vagy nem törölhető, kihagyom."
+        elif [ "$e" = "ssh" ] && ssh_kapcsolat; then
+            figyel "Az SSH-t nem törlöm, mert most is van élő SSH kapcsolat. Ezt a gép előtt ülve tedd."
+        else
+            kell[$e]=1
+        fi
+    done
+    # Webszerver vagy adatbázis nélkül a phpMyAdmin sem működne
+    if [ -n "${kell[apache]:-}${kell[mariadb]:-}" ] && telepitve phpmyadmin; then
+        kell[phpmyadmin]=1
+    fi
+    ESZKOZ_TORLENDO=()
+    if [ -n "${kell[eszkozok]:-}" ]; then
+        info "Megnézem, mely eszközökre épül más program..."
+        mapfile -t ESZKOZ_TORLENDO < <(szabad_eszkozok)
+        [ "${#ESZKOZ_TORLENDO[@]}" -gt 0 ] || unset 'kell[eszkozok]'
+    fi
+    for e in "${ELEMEK[@]}"; do [ -n "${kell[$e]:-}" ] && sor+=("$e"); done
+    [ "${#sor[@]}" -gt 0 ] || { echo "Nincs mit törölni."; return 0; }
+
+    szoveg="Ezeket fogom törölni:\n"
+    for e in "${sor[@]}"; do
+        if [ "$e" = "tuzfal" ]; then szoveg+="  - ${NEV[$e]}: csak KIKAPCSOLOM, a gép védelem nélkül marad\n"
+        else szoveg+="  - ${NEV[$e]}\n"; fi
+        if [ "$e" = "eszkozok" ]; then csomagok+=("${ESZKOZ_TORLENDO[@]}")
+        else mapfile -t -O "${#csomagok[@]}" csomagok < <(torlendo_csomagok "$e"); fi
+    done
+    if [ "${#csomagok[@]}" -gt 0 ]; then
+        mind=$(torles_proba "${csomagok[@]}" | tr '\n' ' ')
+        # Ha a törlés egy be nem jelölt szolgáltatást is magával vinne, megállunk
+        for e in "${!CSOMAG[@]}"; do
+            if [ -z "${kell[$e]:-}" ] && [[ " $mind" == *" ${CSOMAG[$e]} "* ]]; then
+                echo "Nem töröltem semmit: ez magával vinné ezt is: ${NEV[$e]}."
+                echo "Ha azt is törölni akarod, jelöld be mindkettőt."
+                return 1
+            fi
+        done
+        szoveg+="\nEltávolított csomagok:\n$mind\n"
+    fi
+    szoveg+="\nA beállítások és az adatok a gépen maradnak."
+    megerosites "$szoveg" || { echo "Nem töröltem semmit."; return 0; }
+
+    HIBAK=0; EREDMENYEK=()
+    : > "$RESZLETES"; chmod 600 "$RESZLETES"
+    export DEBIAN_FRONTEND=noninteractive
+    # Fordított sorrend: előbb a phpMyAdmin, csak utána az Apache és a MariaDB
+    local i
+    for ((i = ${#sor[@]} - 1; i >= 0; i--)); do torol_egyet "${sor[$i]}"; done
+    naplo_iras
+    cim "Törlés vége"
+    info "Napló: $NAPLO"
+    if [ "$HIBAK" -eq 0 ]; then echo -e "${ZOLD}✔ A TÖRLÉS SIKERES${ALAP}"
+    else echo -e "${PIROS}✘ SIKERTELEN ELEMEK SZÁMA: $HIBAK${ALAP}"; fi
+}
+
 # ----------------------------- ELLENŐRZÉS ------------------------------------
 # Várakozás, amíg egy weboldal válaszol: webre_var URL MÁSODPERC
 webre_var() {
@@ -834,24 +1008,53 @@ osszegzes() {
 # -------------------------------- MENÜ ---------------------------------------
 var_enter() { echo; read -r -p "Nyomj Entert a menühöz... " _; }
 
-# Bejelölős lista: minden sorban látszik, hogy az elem fent van-e már
+# Bejelölős lista. Csak a hiányzó elemek jelölhetők be, a telepítettek a
+# lista fölött látszanak.
 valaszto() {
-    local e sorok=() valasztas
+    local e sorok=() megvan="" valasztas db
     clear
     echo "Telepített elemek keresése..."
     for e in "${ELEMEK[@]}"; do
-        sorok+=("$e" "$(printf '%s: %s' "${NEV[$e]}" "$(allapot "$e")")" OFF)
+        if telepitve "$e"; then megvan+="${megvan:+, }${NEV[$e]}"
+        else sorok+=("$e" "${NEV[$e]}: $(allapot "$e")" OFF); fi
     done
+    db=$((${#sorok[@]} / 3))
+    if [ "$db" -eq 0 ]; then
+        whiptail --title "Mit telepítsek?" --msgbox "Már minden elem telepítve van ezen a gépen." 8 60
+        return 0
+    fi
     valasztas=$(whiptail --title "Mit telepítsek?" --separate-output \
         --ok-button "Telepítés" --cancel-button "Vissza" --checklist \
-        "Szóköz: bejelölés   Tab: gombok   Enter: indítás\nAmi TELEPÍTVE van, azt csak akkor jelöld be, ha újra be akarod állítani." \
-        21 76 "${#ELEMEK[@]}" "${sorok[@]}" 3>&1 1>&2 2>&3) || return 0
+        "Szóköz: bejelölés   Tab: gombok   Enter: indítás\nMÁR TELEPÍTVE: ${megvan:-semmi}" \
+        $((db + 12)) 76 "$db" "${sorok[@]}" 3>&1 1>&2 2>&3) || return 0
     if [ -z "$valasztas" ]; then
         whiptail --msgbox "Semmit nem jelöltél be. A szóköz billentyűvel tudsz jelölni." 8 64
         return 0
     fi
     # shellcheck disable=SC2086   # itt szándékosan szavakra bontjuk a listát
     clear; telepites $valasztas; var_enter
+}
+
+torles_valaszto() {
+    local e sorok=() valasztas db
+    clear
+    echo "Telepített elemek keresése..."
+    for e in $(torolhetok); do sorok+=("$e" "${NEV[$e]}: $(allapot "$e")" OFF); done
+    db=$((${#sorok[@]} / 3))
+    if [ "$db" -eq 0 ]; then
+        whiptail --title "Mit töröljek?" --msgbox "Nincs törölhető elem." 8 50
+        return 0
+    fi
+    valasztas=$(whiptail --title "Mit TÖRÖLJEK?" --separate-output \
+        --ok-button "Törlés" --cancel-button "Vissza" --checklist \
+        "Szóköz: bejelölés   Tab: gombok   Enter: tovább\nTörlés előtt még rákérdezek." \
+        $((db + 10)) 76 "$db" "${sorok[@]}" 3>&1 1>&2 2>&3) || return 0
+    if [ -z "$valasztas" ]; then
+        whiptail --msgbox "Semmit nem jelöltél be. A szóköz billentyűvel tudsz jelölni." 8 64
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    clear; torles $valasztas; var_enter
 }
 
 menu() {
@@ -864,13 +1067,14 @@ menu() {
     while true; do
         v=$(whiptail --title "Iparibicska - $PLATFORM ($(hostname))" \
             --ok-button "Kiválaszt" --cancel-button "Kilépés" --menu \
-            "Mit szeretnél csinálni?" 16 66 6 \
+            "Mit szeretnél csinálni?" 17 66 7 \
             1 "Telepítés: elemek bejelölése" \
             2 "Minden hiányzó elem telepítése" \
             3 "Mi van már telepítve?" \
             4 "Működés ellenőrzése" \
             5 "Wifi beállítása (kliens / AP)" \
-            6 "Hang és LED kipróbálása" 3>&1 1>&2 2>&3) || { clear; return 0; }
+            6 "Hang és LED kipróbálása" \
+            7 "Szolgáltatások törlése" 3>&1 1>&2 2>&3) || { clear; return 0; }
         case "$v" in
             1) valaszto ;;
             2) if whiptail --yesno --yes-button "Igen" --no-button "Nem" \
@@ -883,6 +1087,7 @@ menu() {
             5) clear; wifi_menu; var_enter ;;
             6) clear; [ -n "$JELSZO" ] || JELSZO=$(mentett_jelszo)
                visszajelzes ok; sleep 1; visszajelzes hiba; var_enter ;;
+            7) torles_valaszto ;;
         esac
     done
 }
@@ -892,6 +1097,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --jelszo=*)   JELSZO="${1#*=}" ;;
         --telepit=*)  MOD="telepit"; LISTA="${1#*=}" ;;
+        --torol=*)    MOD="torol"; LISTA="${1#*=}" ;;
         --hianyzo)    MOD="hianyzo" ;;
         --allapot)    MOD="allapot" ;;
         --ellenorzes) MOD="ellenorzes" ;;
@@ -917,6 +1123,7 @@ interfesz_keresese
 case "$MOD" in
     menu)       menu; exit $? ;;
     telepit)    telepites ${LISTA//,/ } || exit 1 ;;
+    torol)      torles ${LISTA//,/ } || exit 1 ;;
     hianyzo)    telepites $(hianyzok) || exit 1 ;;
     allapot)    allapot_lista ;;
     ellenorzes) ellenorzes; osszegzes ;;
