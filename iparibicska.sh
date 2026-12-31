@@ -10,6 +10,8 @@
 #  Telepítés menü nélkül: sudo bash iparibicska.sh --telepit=mqtt,nodered
 #  Minden hiányzó:        sudo bash iparibicska.sh --hianyzo
 #  Törlés menü nélkül:    sudo bash iparibicska.sh --torol=samba,cockpit
+#  Törlés adatokkal:      sudo bash iparibicska.sh --torol-mindent=samba
+#  Újratelepítés:         sudo bash iparibicska.sh --ujratelepit=nodered
 #  Csak ellenőrzés:       sudo bash iparibicska.sh --ellenorzes
 #  Wifi beállítása:       sudo bash iparibicska.sh --wifi
 #  Saját jelszó megadása: --jelszo='SajatJelszo1' (az első telepítéskor)
@@ -32,6 +34,9 @@ ZOLD='\033[1;32m'; PIROS='\033[1;31m'; SARGA='\033[1;33m'; KEK='\033[1;36m'; ALA
 
 HIBAK=0
 EREDMENYEK=()
+TELJES=0                  # 1 = törléskor a beállítások és az adatok is mennek
+MEGTART=0                 # 1 = újratelepítés, a Node-RED beállításaihoz nem nyúlunk
+MENTES=""                 # a teljes törlés mentésmappája
 JELSZO=""
 MOD="menu"
 LISTA=""
@@ -92,7 +97,7 @@ futtat() {
     return 1
 }
 
-sugo() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; }
+sugo() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # Biztonsági másolat egy beállításfájlról, a jogosultságok megtartásával
 mentes() {
@@ -353,7 +358,7 @@ nodered_telepitese() {
     # Saját gyorsítótár kell: a közösben root tulajdonú fájlok lehetnek (EACCES)
     futtat "Node-RED dashboard telepítése" \
         sudo -u "$FELH" -H bash -c 'mkdir -p ~/.node-red && cd ~/.node-red && gyt=$(mktemp -d) && npm install --cache "$gyt" --no-audit --no-fund @flowfuse/node-red-dashboard && rm -rf "$gyt"'
-    futtat "Node-RED jelszavas védelme" nodered_jelszo
+    [ "$MEGTART" -eq 1 ] || futtat "Node-RED jelszavas védelme" nodered_jelszo
     futtat "Node-RED indítása" systemctl enable nodered
     futtat "Node-RED újraindítása" systemctl restart nodered
 }
@@ -623,8 +628,10 @@ hianyzok() {
 }
 
 # --------------------------------- TÖRLÉS ------------------------------------
-# A programokat távolítja el. A beállítások és az adatok (adatbázis, Node-RED
-# folyamatok, Samba mappa) megmaradnak, így újratelepítéskor visszakaphatók.
+# Két módja van:
+#  - csak a program: a beállítások és az adatok a helyükön maradnak
+#  - mindent (TELJES=1): ezek is eltűnnek a helyükről, de előbb a
+#    /root/bicska-mentes/<dátum> mappába kerülnek, így visszahozhatók
 
 # Mely csomagok tartoznak az elemhez? Csak a ténylegesen telepítetteket adja vissza.
 torlendo_csomagok() {
@@ -643,6 +650,65 @@ torlendo_csomagok() {
         cockpit)    lista=(cockpit cockpit-ws cockpit-system cockpit-bridge) ;;
     esac
     for cs in "${lista[@]}"; do csomag_fent "$cs" && echo "$cs"; done
+    # Teljes törlésnél az Apache PHP modulja is megy, különben az
+    # újratelepített Apache nem kapcsolná be, és a PHP oldalak nem futnának
+    [ "$1" = "apache" ] && [ "$TELJES" -eq 1 ] && php_csomagok
+    return 0
+}
+
+php_csomagok() {
+    dpkg-query -W -f='${db:Status-Status} ${Package}\n' \
+        php 'php[0-9]*.[0-9]' 'libapache2-mod-php*' 2>/dev/null | awk '$1 == "installed" {print $2}'
+}
+
+# Áthelyezés, illetve másolás a mentésmappába, az eredeti útvonal megtartásával
+mentesbe_mozgat() {
+    local ut
+    for ut in "$@"; do
+        [ -e "$ut" ] || continue
+        mkdir -p "$MENTES$(dirname "$ut")" && mv "$ut" "$MENTES$ut" || return 1
+        info "áthelyezve a mentésbe: $ut"
+    done
+}
+mentesbe_masol() {
+    local ut
+    for ut in "$@"; do
+        [ -e "$ut" ] || continue
+        mkdir -p "$MENTES$(dirname "$ut")" && cp -a "$ut" "$MENTES$ut" || return 1
+        info "másolat a mentésben: $ut"
+    done
+}
+
+# A smb.conf közös fájl: csak a saját [ipari] részünket vesszük ki belőle
+samba_beallitas_torlese() {
+    smbpasswd -x "$FELH" >> "$RESZLETES" 2>&1
+    [ -e /etc/samba/smb.conf ] || return 0
+    awk '/^\[/ {ki = ($0 ~ /^\[ipari\]/)} !ki' "$MENTES/etc/samba/smb.conf" > /etc/samba/smb.conf
+}
+
+# Teljes törlésnél: adatok és beállítások mentése, a csomag eltávolítása ELŐTT.
+# Ha a mentés nem sikerül, az elemet nem töröljük.
+adatok_mentese() {
+    case "$1" in
+        ssh)        mentesbe_masol /etc/ssh ;;
+        mqtt)       mentesbe_mozgat /etc/mosquitto /var/lib/mosquitto /var/log/mosquitto ;;
+        nodered)    mentesbe_mozgat "$FELH_HOME/.node-red" ;;
+        apache)     mentesbe_masol /etc/apache2 ;;
+        mariadb)    mentesbe_masol /etc/mysql && mentesbe_mozgat /var/lib/mysql ;;
+        phpmyadmin) mentesbe_masol /etc/phpmyadmin /var/lib/phpmyadmin || return 1
+                    printf '%s\n' "phpmyadmin phpmyadmin/dbconfig-remove boolean true" \
+                        "phpmyadmin phpmyadmin/purge boolean true" | debconf-set-selections ;;
+        samba)      mentesbe_masol /etc/samba && samba_beallitas_torlese &&
+                        mentesbe_mozgat "$MEGOSZTAS" ;;
+        cockpit)    mentesbe_masol /etc/cockpit ;;
+        tuzfal)     mentesbe_masol /etc/ufw ;;
+    esac
+}
+
+# A MariaDB-ben lévő saját adatbázisok neve, hogy lásd, mi veszne el
+adatbazisok() {
+    mariadb -Nse 'SHOW DATABASES' 2>/dev/null |
+        grep -vxE 'mysql|sys|information_schema|performance_schema' | tr '\n' ' '
 }
 
 # Az apt előzetes próbája (-s): mi tűnne el összesen, a függőségekkel együtt?
@@ -675,8 +741,21 @@ torolhetok() {
 ssh_kapcsolat() { [ -n "$(ss -Htn state established '( sport = :22 )' 2>/dev/null)" ]; }
 
 # Biztonsági kérdés. Az alapértelmezett válasz mindig a NEM.
+# Teljes törlésnél be kell gépelni, hogy TORLES.
 megerosites() {
-    if [ "$MOD" = "menu" ]; then
+    if [ "$TELJES" -eq 1 ]; then
+        local szo
+        if [ "$MOD" = "menu" ]; then
+            whiptail --title "TELJES TÖRLÉS" --defaultno --scrolltext \
+                --yes-button "Tovább" --no-button "Mégse" --yesno "$1" 20 74 || return 1
+            szo=$(whiptail --title "TELJES TÖRLÉS" --inputbox \
+                "Ha biztos vagy benne, írd be nagybetűkkel: TORLES" 9 60 3>&1 1>&2 2>&3) || return 1
+        else
+            echo -e "\n$1\n"
+            read -r -p "Ha biztos vagy benne, írd be nagybetűkkel, hogy TORLES: " szo
+        fi
+        [ "$szo" = "TORLES" ]
+    elif [ "$MOD" = "menu" ]; then
         whiptail --title "BIZTOSAN TÖRLÖD?" --defaultno --scrolltext \
             --yes-button "Igen, törlöm" --no-button "Nem" --yesno "$1" 20 74
     else
@@ -696,26 +775,45 @@ nodered_torlese() {
     hash -r        # a bash felejtse el a törölt parancs helyét
 }
 
+mariadb_leallt() {
+    local i
+    for i in $(seq 20); do pgrep -x mariadbd > /dev/null || return 0; sleep 1; done
+    return 1
+}
+
 torol_egyet() {
     cim "Törlés: ${NEV[$1]}"
-    local port cs csomagok
+    local port cs csomagok muvelet=remove
+    # A port bezárása az elején van, mert a végén már lehet, hogy nincs ufw
+    if tuzfal_aktiv; then
+        for port in ${PORTOK[$1]:-}; do
+            futtat "port bezárása: $port" ufw delete allow "$port"
+        done
+    fi
+    if [ "$TELJES" -eq 1 ]; then
+        muvelet=purge
+        # Leállítjuk, hogy mentés közben ne írjon a fájljaiba
+        [ -n "${SZOLG[$1]:-}" ] && systemctl stop "${SZOLG[$1]}" >> "$RESZLETES" 2>&1
+        [ "$1" = "mariadb" ] && ! mariadb_leallt && {
+            eredmeny hiba "${NEV[$1]}: nem állt le, ezért nem törlöm"; return; }
+        if ! adatok_mentese "$1"; then
+            eredmeny hiba "${NEV[$1]}: a mentés nem sikerült, ezért nem törlöm (ami már átkerült: $MENTES)"
+            [ -n "${SZOLG[$1]:-}" ] && systemctl start "${SZOLG[$1]}" >> "$RESZLETES" 2>&1
+            return
+        fi
+    fi
     case "$1" in
         nodered) nodered_torlese ;;
-        tuzfal)  futtat "tűzfal kikapcsolása" ufw --force disable ;;
+        tuzfal)  futtat "tűzfal kikapcsolása" ufw --force disable
+                 [ "$TELJES" -eq 1 ] && futtat "ufw eltávolítása" apt-get -y purge ufw ;;
         *)  [ -n "${SZOLG[$1]:-}" ] &&
                 futtat "${SZOLG[$1]} leállítása" systemctl disable --now "${SZOLG[$1]}"
             if [ "$1" = "eszkozok" ]; then csomagok=("${ESZKOZ_TORLENDO[@]}")
             else mapfile -t csomagok < <(torlendo_csomagok "$1"); fi
             [ "${#csomagok[@]}" -gt 0 ] &&
                 futtat "csomagok eltávolítása" apt-get -y -o DPkg::Lock::Timeout=300 \
-                    remove "${csomagok[@]}" ;;
+                    "$muvelet" "${csomagok[@]}" ;;
     esac
-    # A törölt szolgáltatás portja se maradjon nyitva
-    if tuzfal_aktiv; then
-        for port in ${PORTOK[$1]:-}; do
-            futtat "port bezárása: $port" ufw delete allow "$port"
-        done
-    fi
     if [ "$1" = "tuzfal" ]; then
         if tuzfal_aktiv; then eredmeny hiba "${NEV[$1]}: még mindig aktív"
         else eredmeny ok "${NEV[$1]}: kikapcsolva"; fi
@@ -760,7 +858,9 @@ torles() {
 
     szoveg="Ezeket fogom törölni:\n"
     for e in "${sor[@]}"; do
-        if [ "$e" = "tuzfal" ]; then szoveg+="  - ${NEV[$e]}: csak KIKAPCSOLOM, a gép védelem nélkül marad\n"
+        if [ "$e" = "tuzfal" ] && [ "$TELJES" -eq 1 ]; then
+            szoveg+="  - ${NEV[$e]}: kikapcsolom és eltávolítom, a gép védelem nélkül marad\n"
+        elif [ "$e" = "tuzfal" ]; then szoveg+="  - ${NEV[$e]}: csak KIKAPCSOLOM, a gép védelem nélkül marad\n"
         else szoveg+="  - ${NEV[$e]}\n"; fi
         if [ "$e" = "eszkozok" ]; then csomagok+=("${ESZKOZ_TORLENDO[@]}")
         else mapfile -t -O "${#csomagok[@]}" csomagok < <(torlendo_csomagok "$e"); fi
@@ -777,7 +877,14 @@ torles() {
         done
         szoveg+="\nEltávolított csomagok:\n$mind\n"
     fi
-    szoveg+="\nA beállítások és az adatok a gépen maradnak."
+    if [ "$TELJES" -eq 1 ]; then
+        MENTES="/root/bicska-mentes/$(date +%F-%H%M%S)"
+        [ -n "${kell[mariadb]:-}" ] &&
+            szoveg+="\nMINDEN adatbázis eltűnik, nem csak a tiéd: $(adatbazisok)\n"
+        szoveg+="\nA BEÁLLÍTÁSOK ÉS AZ ADATOK IS TÖRLŐDNEK!\nMentés ide készül: $MENTES"
+    else
+        szoveg+="\nA beállítások és az adatok a gépen maradnak."
+    fi
     megerosites "$szoveg" || { echo "Nem töröltem semmit."; return 0; }
 
     HIBAK=0; EREDMENYEK=()
@@ -785,12 +892,81 @@ torles() {
     export DEBIAN_FRONTEND=noninteractive
     # Fordított sorrend: előbb a phpMyAdmin, csak utána az Apache és a MariaDB
     local i
+    if [ "$TELJES" -eq 1 ]; then
+        mkdir -p "$MENTES" && chmod 700 /root/bicska-mentes "$MENTES" ||
+            { echo "Nem tudtam mentésmappát készíteni, nem töröltem semmit."; return 1; }
+        [ -e "$JELSZOFAJL" ] && cp -a "$JELSZOFAJL" "$MENTES/"
+    fi
     for ((i = ${#sor[@]} - 1; i >= 0; i--)); do torol_egyet "${sor[$i]}"; done
+    if [ "$TELJES" -eq 1 ]; then
+        # A közös jelszófájl csak akkor mehet, ha már senki nem használja
+        local hasznalja=0
+        for e in mqtt nodered mariadb phpmyadmin samba; do telepitve "$e" && hasznalja=1; done
+        [ "$hasznalja" -eq 0 ] && rm -f "$JELSZOFAJL"
+    fi
     naplo_iras
     cim "Törlés vége"
     info "Napló: $NAPLO"
+    [ "$TELJES" -eq 1 ] && info "Mentés: $MENTES ($(du -sh "$MENTES" | cut -f1))"
     if [ "$HIBAK" -eq 0 ]; then echo -e "${ZOLD}✔ A TÖRLÉS SIKERES${ALAP}"
     else echo -e "${PIROS}✘ SIKERTELEN ELEMEK SZÁMA: $HIBAK${ALAP}"; fi
+}
+
+# ----------------------------- ÚJRATELEPÍTÉS ---------------------------------
+# A programfájlokat cseréli le. A meglévő beállítások és adatok maradnak, a
+# hiányzó gyári beállításfájlokat viszont pótolja (--force-confmiss).
+ujra_csomagok() {
+    local cs lista=()
+    case "$1" in
+        eszkozok) lista=("${ESZKOZOK[@]}") ;;
+        ssh)      lista=(openssh-server openssh-sftp-server) ;;
+        apache)   mapfile -t lista < <(php_csomagok); lista+=(apache2 apache2-bin apache2-data) ;;
+        mariadb)  lista=(mariadb-server mariadb-server-core mariadb-client) ;;
+        samba)    lista=(samba samba-common samba-common-bin samba-libs) ;;
+        tuzfal)   lista=(ufw) ;;
+        *)        mapfile -t lista < <(torlendo_csomagok "$1") ;;
+    esac
+    for cs in "${lista[@]}"; do csomag_fent "$cs" && echo "$cs"; done
+}
+
+ujratelepit_egyet() {
+    cim "Újratelepítés: ${NEV[$1]}"
+    local csomagok
+    if [ "$1" = "nodered" ]; then
+        MEGTART=1; nodered_telepitese; MEGTART=0
+        return
+    fi
+    mapfile -t csomagok < <(ujra_csomagok "$1")
+    apt_telepit "${NEV[$1]} újratelepítése" --reinstall \
+        -o Dpkg::Options::=--force-confmiss "${csomagok[@]}" || return
+    [ -n "${SZOLG[$1]:-}" ] && indit "${SZOLG[$1]}"
+    [ "$1" = "phpmyadmin" ] && futtat "apache2 újraindítása" systemctl restart apache2
+    [ "$1" = "tuzfal" ] && futtat "tűzfal bekapcsolása" ufw --force enable
+}
+
+# Újratelepíthető elemek: minden, ami fent van (a hosztnév nem program)
+ujratelepithetok() {
+    local e
+    for e in "${ELEMEK[@]}"; do [ "$e" != "hosztnev" ] && telepitve "$e" && echo "$e"; done
+}
+
+# ujratelepites elem1 elem2 ...
+ujratelepites() {
+    local -A kell=()
+    local e sor=()
+    for e in "$@"; do
+        [ -n "${NEV[$e]:-}" ] || { echo "Ismeretlen elem: $e (lehet: ${ELEMEK[*]})"; return 1; }
+        if [ "$e" != "hosztnev" ] && telepitve "$e"; then kell[$e]=1
+        else figyel "${NEV[$e]}: nincs telepítve vagy nem telepíthető újra, kihagyom."; fi
+    done
+    for e in "${ELEMEK[@]}"; do [ -n "${kell[$e]:-}" ] && sor+=("$e"); done
+    [ "${#sor[@]}" -gt 0 ] || { echo "Nincs mit újratelepíteni."; return 0; }
+    HIBAK=0; EREDMENYEK=()
+    : > "$RESZLETES"; chmod 600 "$RESZLETES"
+    alapok
+    for e in "${sor[@]}"; do ujratelepit_egyet "$e"; done
+    ellenorzes
+    osszegzes
 }
 
 # ----------------------------- ELLENŐRZÉS ------------------------------------
@@ -1036,7 +1212,7 @@ valaszto() {
 }
 
 torles_valaszto() {
-    local e sorok=() valasztas db
+    local e sorok=() valasztas db mod
     clear
     echo "Telepített elemek keresése..."
     for e in $(torolhetok); do sorok+=("$e" "${NEV[$e]}: $(allapot "$e")" OFF); done
@@ -1054,7 +1230,35 @@ torles_valaszto() {
         return 0
     fi
     # shellcheck disable=SC2086
-    clear; torles $valasztas; var_enter
+    mod=$(whiptail --title "Hogyan töröljem?" --ok-button "Tovább" --cancel-button "Mégse" --menu \
+        "A beállításokkal és az adatokkal mi legyen?" 11 74 2 \
+        1 "Maradjanak meg, csak a programot töröld" \
+        2 "Azokat is töröld (mentés készül róluk)" 3>&1 1>&2 2>&3) || return 0
+    [ "$mod" = "2" ] && TELJES=1
+    # shellcheck disable=SC2086
+    clear; torles $valasztas; TELJES=0; var_enter
+}
+
+ujra_valaszto() {
+    local e sorok=() valasztas db
+    clear
+    echo "Telepített elemek keresése..."
+    for e in $(ujratelepithetok); do sorok+=("$e" "${NEV[$e]}: $(allapot "$e")" OFF); done
+    db=$((${#sorok[@]} / 3))
+    if [ "$db" -eq 0 ]; then
+        whiptail --title "Mit telepítsek újra?" --msgbox "Még semmi nincs telepítve." 8 50
+        return 0
+    fi
+    valasztas=$(whiptail --title "Mit telepítsek újra?" --separate-output \
+        --ok-button "Újratelepítés" --cancel-button "Vissza" --checklist \
+        "Szóköz: bejelölés   Tab: gombok   Enter: indítás\nA beállítások és az adatok megmaradnak." \
+        $((db + 10)) 76 "$db" "${sorok[@]}" 3>&1 1>&2 2>&3) || return 0
+    if [ -z "$valasztas" ]; then
+        whiptail --msgbox "Semmit nem jelöltél be. A szóköz billentyűvel tudsz jelölni." 8 64
+        return 0
+    fi
+    # shellcheck disable=SC2086
+    clear; ujratelepites $valasztas; var_enter
 }
 
 menu() {
@@ -1067,14 +1271,15 @@ menu() {
     while true; do
         v=$(whiptail --title "Iparibicska - $PLATFORM ($(hostname))" \
             --ok-button "Kiválaszt" --cancel-button "Kilépés" --menu \
-            "Mit szeretnél csinálni?" 17 66 7 \
+            "Mit szeretnél csinálni?" 18 66 8 \
             1 "Telepítés: elemek bejelölése" \
             2 "Minden hiányzó elem telepítése" \
             3 "Mi van már telepítve?" \
             4 "Működés ellenőrzése" \
             5 "Wifi beállítása (kliens / AP)" \
             6 "Hang és LED kipróbálása" \
-            7 "Szolgáltatások törlése" 3>&1 1>&2 2>&3) || { clear; return 0; }
+            7 "Szolgáltatások törlése" \
+            8 "Újratelepítés (a beállítások megmaradnak)" 3>&1 1>&2 2>&3) || { clear; return 0; }
         case "$v" in
             1) valaszto ;;
             2) if whiptail --yesno --yes-button "Igen" --no-button "Nem" \
@@ -1088,6 +1293,7 @@ menu() {
             6) clear; [ -n "$JELSZO" ] || JELSZO=$(mentett_jelszo)
                visszajelzes ok; sleep 1; visszajelzes hiba; var_enter ;;
             7) torles_valaszto ;;
+            8) ujra_valaszto ;;
         esac
     done
 }
@@ -1097,6 +1303,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --jelszo=*)   JELSZO="${1#*=}" ;;
         --telepit=*)  MOD="telepit"; LISTA="${1#*=}" ;;
+        --torol-mindent=*) MOD="torol"; TELJES=1; LISTA="${1#*=}" ;;
+        --ujratelepit=*)   MOD="ujra"; LISTA="${1#*=}" ;;
         --torol=*)    MOD="torol"; LISTA="${1#*=}" ;;
         --hianyzo)    MOD="hianyzo" ;;
         --allapot)    MOD="allapot" ;;
@@ -1123,6 +1331,7 @@ interfesz_keresese
 case "$MOD" in
     menu)       menu; exit $? ;;
     telepit)    telepites ${LISTA//,/ } || exit 1 ;;
+    ujra)       ujratelepites ${LISTA//,/ } || exit 1 ;;
     torol)      torles ${LISTA//,/ } || exit 1 ;;
     hianyzo)    telepites $(hianyzok) || exit 1 ;;
     allapot)    allapot_lista ;;
